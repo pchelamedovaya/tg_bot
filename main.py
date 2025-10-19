@@ -6,6 +6,8 @@ from dotenv import load_dotenv
 import boto3
 from openai import OpenAI
 from yandex_cloud_ml_sdk import YCloudML
+import base64
+import json
 
 load_dotenv()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -16,6 +18,7 @@ YC_SECRET_KEY = os.getenv("YC_SECRET_KEY")
 YC_FOLDER_ID = os.getenv("YC_FOLDER_ID")
 YANDEX_BUCKET = os.getenv("YANDEX_BUCKET")
 YANDEX_OBJECT_KEY = os.getenv("YANDEX_OBJECT_KEY")
+IAM_TOKEN = os.getenv("IAM_TOKEN")
 
 START_HELP_TEXT = (
     "Я помогу ответить на экзаменационный вопрос по «Операционным системам».\n"
@@ -104,10 +107,56 @@ def prepare_answer(question: str) -> str:
         logging.exception("Error calling YandexGPT: %s", e)
         return CANNOT_PREPARE_ANSWER
 
+def recognize_photo(file_id: str) -> str:
+    try:
+        file_info = requests.get(f"{TELEGRAM_API}/getFile?file_id={file_id}").json()
+        file_path = file_info["result"]["file_path"]
+        file_url = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}"
+
+        mime_type = "image/jpeg"
+        if file_path.lower().endswith(".png"):
+            mime_type = "image/png"
+
+        image_bytes = requests.get(file_url).content
+        image_b64 = base64.b64encode(image_bytes).decode("utf-8")
+
+        ocr_url = "https://ocr.api.cloud.yandex.net/ocr/v1/recognizeText"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {IAM_TOKEN}",
+            "x-folder-id": YC_FOLDER_ID,
+        }
+
+        payload = {
+            "mimeType": mime_type,
+            "languageCodes": ["ru", "en"],
+            "content": image_b64
+        }
+
+        response = requests.post(ocr_url, headers=headers, data=json.dumps(payload))
+        data = response.json()
+
+        annotation = data.get("result", {}).get("textAnnotation", {})
+        if not annotation or "blocks" not in annotation:
+            logging.error("No text blocks in OCR response: %s", data)
+            return ""
+
+        text = ""
+        for block in annotation["blocks"]:
+            for line in block["lines"]:
+                words = [w["text"] for w in line["words"]]
+                text += " ".join(words) + "\n"
+
+        return text.strip()
+
+    except Exception as e:
+        logging.exception("Error processing photo with OCR: %s", e)
+        return ""
+
+processed_albums = set()
 @app.route("/webhook", methods=["POST"])
 def webhook():
     update = request.get_json(force=True)
-    logging.info("Got update: %s", update.get("update_id"))
     if "message" not in update:
         return jsonify({}), 200
 
@@ -127,6 +176,31 @@ def webhook():
             return jsonify({}), 200
 
         answer = prepare_answer(text)
+        telegram_send_message(chat_id, answer)
+        return jsonify({}), 200
+
+    if "photo" in msg:
+        if "media_group_id" in msg:
+            album_id = msg["media_group_id"]
+            if album_id in processed_albums:
+                return jsonify({}), 200
+            processed_albums.add(album_id)
+            telegram_send_message(chat_id, ONLY_ONE_PHOTO)
+            return jsonify({}), 200
+
+        photos = msg["photo"]
+        file_id = photos[-1]["file_id"]
+        recognized_text = recognize_photo(file_id)
+
+        if not recognized_text:
+            telegram_send_message(chat_id, CANNOT_PROCESS_PHOTO)
+            return jsonify({}), 200
+
+        if not is_exam_question(recognized_text):
+            telegram_send_message(chat_id, NOT_UNDERSTAND_TEXT)
+            return jsonify({}), 200
+
+        answer = prepare_answer(recognized_text)
         telegram_send_message(chat_id, answer)
         return jsonify({}), 200
 
