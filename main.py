@@ -5,6 +5,7 @@ import requests
 from dotenv import load_dotenv
 import boto3
 from openai import OpenAI
+from yandex_cloud_ml_sdk import YCloudML
 
 load_dotenv()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -41,6 +42,10 @@ yandex_client = OpenAI(
     base_url="https://rest-assistant.api.cloud.yandex.net/v1",
     project=YC_FOLDER_ID
 )
+yandex_sdk = YCloudML(
+    folder_id=YC_FOLDER_ID,
+    auth=YC_SECRET_KEY
+)
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -60,10 +65,25 @@ def get_instruction() -> str:
     except Exception as e:
         logging.exception("Error reading instruction from Object Storage: %s", e)
         return ""
-# print(get_instruction())
 
 def is_exam_question(text: str) -> bool:
-    return True
+    try:
+        model = yandex_sdk.models.text_classifiers("yandexgpt").configure(
+            task_description="Определи, относится ли сообщение к экзаменационным вопросам по дисциплине 'Операционные системы'.",
+            labels=["вопрос по ОС", "другое"]
+        )
+
+        result = model.run(text)
+        top_label = result[0]["label"].lower()
+        confidence = result[0]["confidence"]
+
+        logging.info(f"Classification result: {top_label} ({confidence:.2f})")
+
+        return top_label == "вопрос по ос" and confidence > 0.5
+
+    except Exception as e:
+        logging.exception("Error classifying question: %s", e)
+        return False
 
 def prepare_answer(question: str) -> str:
     instruction_text = get_instruction()
