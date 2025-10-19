@@ -3,19 +3,47 @@ import logging
 from flask import Flask, request, jsonify
 import requests
 from dotenv import load_dotenv
+import boto3
+from openai import OpenAI
 
-app = Flask(__name__)
-logging.basicConfig(level=logging.INFO)
 load_dotenv()
-
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-print("TELEGRAM_TOKEN:", TELEGRAM_TOKEN)
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+YANDEX_ACCESS_KEY = os.getenv("YANDEX_ACCESS_KEY")
+YANDEX_SECRET_KEY = os.getenv("YANDEX_SECRET_KEY")
+YC_SECRET_KEY = os.getenv("YC_SECRET_KEY")
+YC_FOLDER_ID = os.getenv("YC_FOLDER_ID")
+YANDEX_BUCKET = os.getenv("YANDEX_BUCKET")
+YANDEX_OBJECT_KEY = os.getenv("YANDEX_OBJECT_KEY")
+
 START_HELP_TEXT = (
     "Я помогу ответить на экзаменационный вопрос по «Операционным системам».\n"
     "Присылайте вопрос — фото или текстом."
 )
+NOT_UNDERSTAND_TEXT = (
+    "Я не могу понять вопрос.\n"
+    "Пришлите экзаменационный вопрос по «Операционным системам» — фото или текстом."
+)
+CANNOT_PREPARE_ANSWER = "Я не смог подготовить ответ на экзаменационный вопрос."
 ONLY_TEXT_OR_PHOTO = "Я могу обработать только текстовое сообщение или фотографию."
+ONLY_ONE_PHOTO = "Я могу обработать только одну фотографию."
+CANNOT_PROCESS_PHOTO = "Я не могу обработать эту фотографию."
+
+
+s3 = boto3.client(
+    "s3",
+    endpoint_url="https://storage.yandexcloud.net",
+    aws_access_key_id=YANDEX_ACCESS_KEY,
+    aws_secret_access_key=YANDEX_SECRET_KEY
+)
+yandex_client = OpenAI(
+    api_key=YC_SECRET_KEY,
+    base_url="https://rest-assistant.api.cloud.yandex.net/v1",
+    project=YC_FOLDER_ID
+)
+
+app = Flask(__name__)
+logging.basicConfig(level=logging.INFO)
 
 
 def telegram_send_message(chat_id: int, text: str):
@@ -25,6 +53,36 @@ def telegram_send_message(chat_id: int, text: str):
     logging.info("sendMessage status: %s", resp.status_code)
     return resp
 
+def get_instruction() -> str:
+    try:
+        obj = s3.get_object(Bucket=YANDEX_BUCKET, Key=YANDEX_OBJECT_KEY)
+        return obj["Body"].read().decode("utf-8")
+    except Exception as e:
+        logging.exception("Error reading instruction from Object Storage: %s", e)
+        return ""
+# print(get_instruction())
+
+def is_exam_question(text: str) -> bool:
+    return True
+
+def prepare_answer(question: str) -> str:
+    instruction_text = get_instruction()
+    if not instruction_text:
+        return CANNOT_PREPARE_ANSWER
+    input_list = [
+        {"role": "system", "content": instruction_text},
+        {"role": "user", "content": question}
+    ]
+    try:
+        response = yandex_client.responses.create(
+            model=f"gpt://{YC_FOLDER_ID}/yandexgpt",
+            input=input_list,
+            max_output_tokens=250
+        )
+        return response.output_text.strip()
+    except Exception as e:
+        logging.exception("Error calling YandexGPT: %s", e)
+        return CANNOT_PREPARE_ANSWER
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
@@ -41,6 +99,16 @@ def webhook():
         if cmd in ("/start", "/help"):
             telegram_send_message(chat_id, START_HELP_TEXT)
             return jsonify({}), 200
+
+    if "text" in msg:
+        text = msg["text"]
+        if not is_exam_question(text):
+            telegram_send_message(chat_id, NOT_UNDERSTAND_TEXT)
+            return jsonify({}), 200
+
+        answer = prepare_answer(text)
+        telegram_send_message(chat_id, answer)
+        return jsonify({}), 200
 
     telegram_send_message(chat_id, ONLY_TEXT_OR_PHOTO)
     return jsonify({}), 200
