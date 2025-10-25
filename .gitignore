@@ -31,3 +31,32 @@ venv.bak/
 *.tmp
 *.bak
 *.swp
+
+# Terraform
+# Local .terraform directories
+**/.terraform/*
+
+# .tfstate files
+*.tfstate
+*.tfstate.*
+
+# All .tfvars files
+*.tfvars
+*.tfvars.json
+
+# tfplan files
+*.tfplan
+
+# CLI configuration files
+.terraformrc
+terraform.rc
+
+# Lock file
+.terraform.lock.hcl
+
+# Terraform cache directory
+.terraform/
+
+# Local backup files
+backup/
+*.backup
