@@ -1,6 +1,2 @@
-python-dotenv>=1.1.1
-Flask>=2.3.2
 requests>=2.31.0
-boto3>=1.40.55
-openai>=2.5.0
-yandex_cloud_ml_sdk>=0.16.0
+boto3==1.26.0
