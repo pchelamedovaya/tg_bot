@@ -1,15 +1,15 @@
 import os
 import logging
-from flask import Flask, request, jsonify
 import requests
-from dotenv import load_dotenv
 import boto3
-from openai import OpenAI
-from yandex_cloud_ml_sdk import YCloudML
 import base64
 import json
+import time
+import re
 
-load_dotenv()
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 YANDEX_ACCESS_KEY = os.getenv("YANDEX_ACCESS_KEY")
@@ -18,7 +18,6 @@ YC_SECRET_KEY = os.getenv("YC_SECRET_KEY")
 YC_FOLDER_ID = os.getenv("YC_FOLDER_ID")
 YANDEX_BUCKET = os.getenv("YANDEX_BUCKET")
 YANDEX_OBJECT_KEY = os.getenv("YANDEX_OBJECT_KEY")
-IAM_TOKEN = os.getenv("IAM_TOKEN")
 
 START_HELP_TEXT = (
     "Я помогу ответить на экзаменационный вопрос по «Операционным системам».\n"
@@ -34,75 +33,154 @@ ONLY_ONE_PHOTO = "Я могу обработать только одну фот�
 CANNOT_PROCESS_PHOTO = "Я не могу обработать эту фотографию."
 
 
-s3 = boto3.client(
-    "s3",
-    endpoint_url="https://storage.yandexcloud.net",
-    aws_access_key_id=YANDEX_ACCESS_KEY,
-    aws_secret_access_key=YANDEX_SECRET_KEY
-)
-yandex_client = OpenAI(
-    api_key=YC_SECRET_KEY,
-    base_url="https://rest-assistant.api.cloud.yandex.net/v1",
-    project=YC_FOLDER_ID
-)
-yandex_sdk = YCloudML(
-    folder_id=YC_FOLDER_ID,
-    auth=YC_SECRET_KEY
-)
+def initialize_clients():
+    try:
+        session = boto3.session.Session()
+        s3 = session.client(
+            service_name="s3",
+            endpoint_url="https://storage.yandexcloud.net",
+            aws_access_key_id=YANDEX_ACCESS_KEY,
+            aws_secret_access_key=YANDEX_SECRET_KEY
+        )
+        logger.info("s3 client initialized successfully")
+        return s3
+    except Exception as e:
+        logger.error(f"Error initializing s3 client: {e}")
+        return None
 
-app = Flask(__name__)
-logging.basicConfig(level=logging.INFO)
+s3_client = initialize_clients()
 
 
 def telegram_send_message(chat_id: int, text: str):
     url = f"{TELEGRAM_API}/sendMessage"
     payload = {"chat_id": chat_id, "text": text}
     resp = requests.post(url, json=payload, timeout=10)
-    logging.info("sendMessage status: %s", resp.status_code)
     return resp
 
 def get_instruction() -> str:
+    if s3_client is None:
+        return ""
     try:
-        obj = s3.get_object(Bucket=YANDEX_BUCKET, Key=YANDEX_OBJECT_KEY)
-        return obj["Body"].read().decode("utf-8")
+        obj = s3_client.get_object(Bucket=YANDEX_BUCKET, Key=YANDEX_OBJECT_KEY)
+        instruction = obj["Body"].read().decode("utf-8")
+        logger.info(f"Successfully read instruction, length: {len(instruction)}")
+        return instruction
     except Exception as e:
         logging.exception("Error reading instruction from Object Storage: %s", e)
         return ""
 
+def get_instruction_section(section: str) -> str:
+    instruction_text = get_instruction()
+    if not instruction_text:
+        return ""
+
+    pattern = rf'\[{section}\](.*?)(?=\[|$)'
+    match = re.search(pattern, instruction_text, re.DOTALL)
+
+    if match:
+        section_content = match.group(1).strip()
+        logger.info(f"Successfully read section [{section}], length: {len(section_content)}")
+        return section_content
+    else:
+        logger.error(f"Section [{section}] not found in instruction file")
+        return ""
+
 def is_exam_question(text: str) -> bool:
     try:
-        model = yandex_sdk.models.text_classifiers("yandexgpt").configure(
-            task_description="Определи, относится ли сообщение к экзаменационным вопросам по дисциплине 'Операционные системы'.",
-            labels=["вопрос по ОС", "другое"]
-        )
+        classification_instruction = get_instruction_section("CLASSIFICATION")
+        if not classification_instruction:
+            logger.error("No classification instruction section available - using fallback")
 
-        result = model.run(text)
-        top_label = result[0]["label"].lower()
-        confidence = result[0]["confidence"]
+        url = "https://llm.api.cloud.yandex.net/foundationModels/v1/completion"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Api-Key {YC_SECRET_KEY}",
+            "x-folder-id": YC_FOLDER_ID
+        }
 
-        logging.info(f"Classification result: {top_label} ({confidence:.2f})")
+        payload = {
+            "modelUri": f"gpt://{YC_FOLDER_ID}/yandexgpt",
+            "completionOptions": {
+                "stream": False,
+                "temperature": 0.1,
+                "maxTokens": 50
+            },
+             "messages": [
+                {
+                    "role": "system",
+                    "text": classification_instruction
+                },
+                {
+                    "role": "user",
+                    "text": f"Вопрос: '{text}'\n\nЭто вопрос по операционным системам? Ответь только ДА или НЕТ."
+                }
+            ]
+        }
 
-        return top_label == "вопрос по ос" and confidence > 0.5
+        response = requests.post(url, headers=headers, json=payload, timeout=30)
+
+        if response.status_code == 200:
+            data = response.json()
+            answer = data["result"]["alternatives"][0]["message"]["text"].strip().upper()
+
+            is_os_related = "ДА" in answer
+            return is_os_related
+        else:
+            logger.error(f"AI Studio API error: {response.status_code}")
+            return False
 
     except Exception as e:
-        logging.exception("Error classifying question: %s", e)
+        logging.exception("Error classifying question with AI Studio: %s", e)
         return False
 
 def prepare_answer(question: str) -> str:
     instruction_text = get_instruction()
     if not instruction_text:
         return CANNOT_PREPARE_ANSWER
-    input_list = [
-        {"role": "system", "content": instruction_text},
-        {"role": "user", "content": question}
-    ]
+
+    main_instruction = re.sub(r'\[CLASSIFICATION\].*', '', instruction_text, flags=re.DOTALL).strip()
     try:
-        response = yandex_client.responses.create(
-            model=f"gpt://{YC_FOLDER_ID}/yandexgpt",
-            input=input_list,
-            max_output_tokens=250
-        )
-        return response.output_text.strip()
+        logger.info("Calling YandexGPT API via direct request...")
+
+        url = "https://llm.api.cloud.yandex.net/foundationModels/v1/completion"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Api-Key {YC_SECRET_KEY}",
+            "x-folder-id": YC_FOLDER_ID
+        }
+
+        payload = {
+            "modelUri": f"gpt://{YC_FOLDER_ID}/yandexgpt",
+            "completionOptions": {
+                "stream": False,
+                "temperature": 0.3,
+                "maxTokens": 300
+            },
+            "messages": [
+                {
+                    "role": "system",
+                    "text": main_instruction
+                },
+                {
+                    "role": "user",
+                    "text": question
+                }
+            ]
+        }
+        response = requests.post(url, headers=headers, json=payload, timeout=30)
+
+        if response.status_code == 200:
+            data = response.json()
+            if "result" in data and "alternatives" in data["result"]:
+                answer = data["result"]["alternatives"][0]["message"]["text"]
+                return answer.strip()
+            else:
+                logger.error(f"Unexpected response format: {data}")
+                return CANNOT_PREPARE_ANSWER
+        else:
+            logger.error(f"YandexGPT API error: {response.status_code} - {response.text}")
+            return CANNOT_PREPARE_ANSWER
+
     except Exception as e:
         logging.exception("Error calling YandexGPT: %s", e)
         return CANNOT_PREPARE_ANSWER
@@ -123,7 +201,7 @@ def recognize_photo(file_id: str) -> str:
         ocr_url = "https://ocr.api.cloud.yandex.net/ocr/v1/recognizeText"
         headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {IAM_TOKEN}",
+            "Authorization": f"Api-Key {YC_SECRET_KEY}",
             "x-folder-id": YC_FOLDER_ID,
         }
 
@@ -153,12 +231,41 @@ def recognize_photo(file_id: str) -> str:
         logging.exception("Error processing photo with OCR: %s", e)
         return ""
 
-processed_albums = set()
-@app.route("/webhook", methods=["POST"])
-def webhook():
-    update = request.get_json(force=True)
+processed_albums = {}
+ALBUM_CACHE_TTL = 30
+def cleanup_album_cache():
+    current_time = time.time()
+    expired_albums = [
+        album_id for album_id, timestamp in processed_albums.items()
+        if current_time - timestamp > ALBUM_CACHE_TTL
+    ]
+    for album_id in expired_albums:
+        del processed_albums[album_id]
+
+def handler(event, context):
+    cleanup_album_cache()
+
+    try:
+        if 'body' in event:
+            body = event['body']
+            if isinstance(body, str):
+                update = json.loads(body)
+            else:
+                update = body
+        else:
+            update = event
+    except Exception as e:
+        logger.error(f"Error parsing request body: {e}")
+        return {
+            'statusCode': 400,
+            'body': json.dumps({'error': 'Invalid JSON'})
+        }
+
     if "message" not in update:
-        return jsonify({}), 200
+        return {
+            'statusCode': 200,
+            'body': json.dumps({'ok': True})
+        }
 
     msg = update["message"]
     chat_id = msg["chat"]["id"]
@@ -167,26 +274,41 @@ def webhook():
         cmd = msg["text"].split()[0]
         if cmd in ("/start", "/help"):
             telegram_send_message(chat_id, START_HELP_TEXT)
-            return jsonify({}), 200
+            return {
+                'statusCode': 200,
+                'body': json.dumps({'ok': True})
+            }
 
     if "text" in msg:
         text = msg["text"]
         if not is_exam_question(text):
             telegram_send_message(chat_id, NOT_UNDERSTAND_TEXT)
-            return jsonify({}), 200
-
-        answer = prepare_answer(text)
-        telegram_send_message(chat_id, answer)
-        return jsonify({}), 200
+        else:
+            answer = prepare_answer(text)
+            telegram_send_message(chat_id, answer)
+        return {
+            'statusCode': 200,
+            'body': json.dumps({'ok': True})
+        }
 
     if "photo" in msg:
         if "media_group_id" in msg:
             album_id = msg["media_group_id"]
+            current_time = time.time()
+
             if album_id in processed_albums:
-                return jsonify({}), 200
-            processed_albums.add(album_id)
+                logger.info(f"Album {album_id} already processed, skipping")
+                return {
+                    'statusCode': 200,
+                    'body': json.dumps({'ok': True})
+                }
+
+            processed_albums[album_id] = current_time
             telegram_send_message(chat_id, ONLY_ONE_PHOTO)
-            return jsonify({}), 200
+            return {
+                'statusCode': 200,
+                'body': json.dumps({'ok': True})
+            }
 
         photos = msg["photo"]
         file_id = photos[-1]["file_id"]
@@ -194,19 +316,19 @@ def webhook():
 
         if not recognized_text:
             telegram_send_message(chat_id, CANNOT_PROCESS_PHOTO)
-            return jsonify({}), 200
-
-        if not is_exam_question(recognized_text):
+        elif not is_exam_question(recognized_text):
             telegram_send_message(chat_id, NOT_UNDERSTAND_TEXT)
-            return jsonify({}), 200
+        else:
+            answer = prepare_answer(recognized_text)
+            telegram_send_message(chat_id, answer)
 
-        answer = prepare_answer(recognized_text)
-        telegram_send_message(chat_id, answer)
-        return jsonify({}), 200
+        return {
+            'statusCode': 200,
+            'body': json.dumps({'ok': True})
+        }
 
     telegram_send_message(chat_id, ONLY_TEXT_OR_PHOTO)
-    return jsonify({}), 200
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)))
+    return {
+        'statusCode': 200,
+        'body': json.dumps({'ok': True})
+    }
